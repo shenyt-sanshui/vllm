@@ -147,11 +147,12 @@ class CustomAllreduce:
         # this checks hardware and driver support for NVLink
         assert current_platform.is_cuda_alike()
         fully_connected = current_platform.is_fully_connected(physical_device_ids)
-        if world_size > 2 and not fully_connected:
+        if world_size > 2 and not fully_connected and not envs.VLLM_CUSTOM_AR_ON_PCIE:
             logger.warning(
                 "Custom allreduce is disabled because it's not supported on"
                 " more than two PCIe-only GPUs. To silence this warning, "
-                "specify disable_custom_all_reduce=True explicitly."
+                "specify disable_custom_all_reduce=True explicitly. To enable"
+                " it anyway on PCIe-only GPUs, set VLLM_CUSTOM_AR_ON_PCIE=1."
             )
             return
         # test P2P capability, this checks software/cudaruntime support
@@ -187,6 +188,12 @@ class CustomAllreduce:
         self.max_size = max_size
         self.rank = rank
         self.world_size = world_size
+        # On PCIe-only boxes fully_connected is False, which leaves the kernel
+        # dispatch switch (csrc/custom_all_reduce.cuh) without a branch for
+        # world_size>2, so no kernel launches and the output is garbage. P2P
+        # over PCIe works here, so treat it as connected when opted in.
+        if envs.VLLM_CUSTOM_AR_ON_PCIE:
+            fully_connected = True
         self.fully_connected = fully_connected
         self._ptr = ops.init_custom_ar(
             self.meta_ptrs, self.rank_data, rank, self.fully_connected
@@ -237,8 +244,9 @@ class CustomAllreduce:
         if not is_weak_contiguous(inp):
             return False
         # for 4 or more non NVLink-capable GPUs, custom allreduce provides
-        # little performance improvement over NCCL.
-        if self.world_size == 2 or self.fully_connected:
+        # little performance improvement over NCCL, so it is gated off by
+        # default. VLLM_CUSTOM_AR_ON_PCIE lifts that gate for PCIe-only setups.
+        if self.world_size == 2 or self.fully_connected or envs.VLLM_CUSTOM_AR_ON_PCIE:
             return inp_size < self.max_size
         return False
 

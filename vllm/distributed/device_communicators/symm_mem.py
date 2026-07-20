@@ -62,20 +62,22 @@ class SymmMemCommunicator:
             )
             return
         self.device_capability = capability.as_version_str()
-        if self.device_capability not in SYMM_MEM_ALL_REDUCE_MAX_SIZES:
-            logger.warning(
-                "SymmMemCommunicator: Device capability %s not supported, "
-                "communicator is not available.",
-                self.device_capability,
-            )
-            return
-        if self.world_size not in SYMM_MEM_ALL_REDUCE_MAX_SIZES[self.device_capability]:
-            logger.warning(
-                "SymmMemCommunicator: World size %d not supported, "
-                "communicator is not available.",
-                self.world_size,
-            )
-            return
+        # TEMP: bypass capability gate for debugging / local testing.
+        # if self.device_capability not in SYMM_MEM_ALL_REDUCE_MAX_SIZES:
+        #     logger.warning(
+        #         "SymmMemCommunicator: Device capability %s not supported, "
+        #         "communicator is not available.",
+        #         self.device_capability,
+        #     )
+        #     return
+        # TEMP: bypass world-size gate for debugging / local testing.
+        # if self.world_size not in SYMM_MEM_ALL_REDUCE_MAX_SIZES[self.device_capability]:
+        #     logger.warning(
+        #         "SymmMemCommunicator: World size %d not supported, "
+        #         "communicator is not available.",
+        #         self.world_size,
+        #     )
+        #     return
         # Use override max_size if provided, otherwise use default
         if max_size_override is not None:
             self.max_size = max_size_override

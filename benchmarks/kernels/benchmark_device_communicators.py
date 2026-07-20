@@ -47,14 +47,17 @@ from vllm.utils.argparse_utils import FlexibleArgumentParser
 logger = init_logger(__name__)
 
 # Default sequence lengths to benchmark
-DEFAULT_SEQUENCE_LENGTHS = [16, 64, 128, 512, 1024, 2048, 4096, 8192]
-
+# DEFAULT_SEQUENCE_LENGTHS = [16, 64, 128, 512, 1024, 2048, 4096, 8192]
+DEFAULT_SEQUENCE_LENGTHS = [1 << i for i in range(26)]
 # Fixed hidden size and dtype for all benchmarks
-HIDDEN_SIZE = 8192
+HIDDEN_SIZE = 8
 BENCHMARK_DTYPE = torch.bfloat16
 
 # CUDA graph settings
 CUDA_GRAPH_CAPTURE_CYCLES = 10
+
+# Timing method: CUDA events (pure GPU time) vs perf_counter (CPU wall clock)
+USE_CUDA_EVENTS = False
 
 
 class CommunicatorBenchmark:
@@ -365,19 +368,37 @@ class CommunicatorBenchmark:
                 graph.replay()
             torch.accelerator.synchronize()
 
-            torch.accelerator.synchronize()
-            start_time = time.perf_counter()
+            if USE_CUDA_EVENTS:
+                # Pure GPU time via CUDA events (matches nccl-tests), excludes
+                # host-side replay dispatch and CPU<->GPU sync overhead.
+                start_event = torch.cuda.Event(enable_timing=True)
+                end_event = torch.cuda.Event(enable_timing=True)
+                start_event.record(stream)
+                with torch.cuda.stream(stream):
+                    for _ in range(num_trials):
+                        graph.replay()
+                end_event.record(stream)
+                torch.accelerator.synchronize()
+                elapsed_ms = start_event.elapsed_time(end_event)
+                return elapsed_ms / num_trials / CUDA_GRAPH_CAPTURE_CYCLES
+            else:
+                # CPU wall-clock time, includes host-side replay overhead.
+                torch.accelerator.synchronize()
+                start_time = time.perf_counter()
 
-            for _ in range(num_trials):
-                graph.replay()
-            torch.accelerator.synchronize()
+                for _ in range(num_trials):
+                    graph.replay()
+                torch.accelerator.synchronize()
 
-            end_time = time.perf_counter()
+                end_time = time.perf_counter()
 
-            # Convert to ms and divide by CUDA_GRAPH_CAPTURE_CYCLES
-            return (
-                (end_time - start_time) / num_trials / CUDA_GRAPH_CAPTURE_CYCLES * 1000
-            )
+                # Convert to ms and divide by CUDA_GRAPH_CAPTURE_CYCLES
+                return (
+                    (end_time - start_time)
+                    / num_trials
+                    / CUDA_GRAPH_CAPTURE_CYCLES
+                    * 1000
+                )
 
         except Exception as e:
             logger.error("CUDA graph benchmark failed: %s", e)
@@ -441,7 +462,7 @@ def print_results(
 
             # Format tensor size (MB)
             tensor_size_mb = tensor_bytes / (1024 * 1024)
-            tensor_size_str = f"{tensor_size_mb:.2f} MB"
+            tensor_size_str = f"{tensor_bytes:.2f} B"
 
             # Format tensor shape
             tensor_shape = f"({seq_len}, {HIDDEN_SIZE})"
@@ -449,7 +470,7 @@ def print_results(
             row = f"{tensor_shape:<20}{tensor_size_str:<15}"
             for comm in all_comms:
                 if comm in results[seq_len]:
-                    row += f"{results[seq_len][comm]:<20.3f}"
+                    row += f"{results[seq_len][comm]:<20.4f}"
                 else:
                     row += f"{'N/A':<20}"
 
@@ -483,9 +504,30 @@ def main():
         "--num-trials", type=int, default=50, help="Number of benchmark trials"
     )
 
+    parser.add_argument(
+        "--graph-cycles",
+        type=int,
+        default=10,
+        help="Number of allreduces captured per CUDA graph. Larger values "
+        "amortize the per-replay CPU submission cost over more ops, lowering "
+        "the measured per-op latency for tiny messages.",
+    )
+
+    parser.add_argument(
+        "--use-cuda-events",
+        action="store_true",
+        help="Measure pure GPU time with CUDA events instead of the CPU "
+        "wall clock (time.perf_counter). Matches nccl-tests methodology and "
+        "excludes host-side graph replay dispatch overhead.",
+    )
+
     parser.add_argument("--output-json", type=str, help="Output results to JSON file")
 
     args = parser.parse_args()
+
+    global CUDA_GRAPH_CAPTURE_CYCLES, USE_CUDA_EVENTS
+    CUDA_GRAPH_CAPTURE_CYCLES = args.graph_cycles
+    USE_CUDA_EVENTS = args.use_cuda_events
 
     # Initialize distributed
     if not dist.is_initialized():
